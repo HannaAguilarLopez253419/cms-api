@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: cms-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-cms_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cms_password}
+      POSTGRES_DB: ${POSTGRES_DB:-cms_db}
+    ports:
+      - "5432:5432"
+    volumes:
+      - cms_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cms_user} -d ${POSTGRES_DB:-cms_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  cms-api:
+    build: .
+    container_name: cms-core-api
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-cms_user}:${POSTGRES_PASSWORD:-cms_password}@postgres:5432/${POSTGRES_DB:-cms_db}
+      STATIC_GENERATOR_URL: ${STATIC_GENERATOR_URL:-http://host.docker.internal:8001}
+      METRICS_SERVICE_URL: ${METRICS_SERVICE_URL:-http://host.docker.internal:8000}
+    ports:
+      - "8080:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  cms_pg_data:
