@@ -1,31 +1,45 @@
 # CMS Core API (`cms-api`)
 
-API REST en Python (FastAPI + PostgreSQL) para administrar cuentas, sitios (`landing-page` y `blog`), publicaciones con bloques, compilación estática mediante `static-sites-generator`, despliegue hacia GitHub Pages vía `repository_dispatch` y consulta/caché de métricas desde `metrics-navigation`.
+API principal del CMS en **FastAPI + PostgreSQL** para gestionar cuentas, sitios, publicaciones, imágenes y métricas, desplegada junto con los servicios externos del profesor (`static-sites-generator` y `metrics-navigation`) en una sola instancia AWS EC2.
 
-## Arquitectura del Ecosistema
+> **Importante:** `static-sites-generator` y `metrics-navigation` son servicios externos que **no se modifican**.
 
-- **Frontend CMS (Vercel)**: Consume esta API vía HTTPS con JWT y CORS habilitado (`https://*.vercel.app`).
-- **CMS Core API (`:8080`, AWS EC2)**: PostgreSQL para usuarios, sitios, publicaciones y snapshots de métricas.
-- **Static Sites Generator (`:8001`, AWS EC2)**: Recibe `POST /api/v1/pages` al publicar y genera el HTML estático.
-- **Metrics Navigation (`:8000`, AWS EC2)**: Recibe beacons desde los sitios en GitHub Pages y entrega métricas por documento (`GET /api/v1/documents/{id}/metrics`).
-- **Landing Page & Blog (GitHub Pages)**: Repositorios separados que escuchan el evento `repository_dispatch` (`cms-publish`) para actualizar GitHub Pages.
+---
 
-## Desarrollo Local
+## Arquitectura del flujo de publicación
+
+```text
+Panel Admin (Vercel)
+   │
+   ▼  POST /api/v1/publications/{id}/publish
+cms-api (FastAPI + PostgreSQL, :8080)
+   │
+   ├──► 1. Compila HTML en static-sites-generator (:8001) usando slug "{site.slug}-{pub.slug}"
+   ├──► 2. Si es Blog (DEV_BLOG), descarga el HTML y hace commit a {slug}/index.html en GitHub
+   └──► 3. Sube data/cms-content.json (todas las publicaciones PUBLISHED + media) a GitHub Pages
+```
+
+### Métricas
+- `cms-api` consulta primero la superficie GraphQL (`/v1/query` con `X-Admin-Key`) de `metrics-navigation` por sitio y ruta, y si no hay datos disponibles hace fallback al endpoint REST `GET /api/v1/documents/{id}/metrics` del servicio externo (el cual devuelve valores de ejemplo fijos).
+
+---
+
+## Desarrollo local
 
 ```bash
 python -m venv .venv
-.\.venv\Scripts\activate
+.\.venv\Scripts\activate      # En Linux/macOS: source .venv/bin/activate
 pip install -r requirements.txt
+copy env.example .env         # En Linux/macOS: cp env.example .env
 uvicorn app.main:app --host 0.0.0.0 --port 8080 --reload
 ```
 
-Swagger UI: `http://localhost:8080/docs`
+- Documentación interactiva Swagger UI: `http://localhost:8080/docs`
+- Contratos para el frontend en Vercel: ver [FRONTEND_ADMIN.md](FRONTEND_ADMIN.md)
+- Guía de despliegue paso a paso en AWS EC2: ver [DESPLIEGUE_EC2.md](DESPLIEGUE_EC2.md)
 
-## Despliegue en AWS EC2 con Docker
+## Pruebas automatizadas
 
-1. Copia `env.example` a `.env` y configura `SECRET_KEY`, `DATABASE_URL`, `FRONTEND_ORIGINS` (tu URL de Vercel) y `GITHUB_TOKEN`.
-2. Levanta PostgreSQL y la API:
-   ```bash
-   docker compose up -d --build
-   ```
-3. Configura Nginx (`deploy/nginx-cms.conf`) + Certbot (HTTPS) en EC2 para exponer el puerto `8080` de forma segura hacia Vercel.
+```bash
+pytest -v
+```

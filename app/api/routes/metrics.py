@@ -8,7 +8,11 @@ from app.api.deps import get_current_user
 from app.core.database import get_db
 from app.models import MetricSnapshot, Publication, Site, User
 from app.schemas import MetricSnapshotResponse, SiteMetricsSummary
-from app.services.metrics_client import MetricsServiceError, fetch_document_metrics
+from app.services.metrics_client import (
+    MetricsServiceError,
+    build_publication_route,
+    fetch_document_metrics,
+)
 
 router = APIRouter(tags=["metrics"])
 
@@ -25,8 +29,18 @@ async def sync_publication_metrics(
     if not pub:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Publicación no encontrada")
 
+    site = db.get(Site, pub.site_id)
+    site_slug = (site.metrics_site_slug or site.slug) if site else None
+    route = build_publication_route(site.pages_url, site.site_type, pub.slug) if site else None
+
     try:
-        remote = await fetch_document_metrics(pub.id, date_from=date_from, date_to=date_to)
+        remote = await fetch_document_metrics(
+            pub.id,
+            date_from=date_from,
+            date_to=date_to,
+            site_slug=site_slug,
+            route=route,
+        )
     except MetricsServiceError as exc:
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
@@ -60,7 +74,9 @@ async def get_publication_metrics(
 
     if refresh:
         try:
-            await sync_publication_metrics(pub_id=pub_id, db=db, _=current_user)
+            await sync_publication_metrics(
+                pub_id=pub_id, date_from=None, date_to=None, db=db, _=current_user
+            )
         except HTTPException:
             pass
 

@@ -16,12 +16,14 @@ class Settings(BaseSettings):
     secret_key: str = "dev-secret-key-change-in-production-32chars"
     algorithm: str = "HS256"
     access_token_expire_minutes: int = 1440
+    allow_registration: bool = False
 
     database_url: str = "postgresql+psycopg://cms_user:cms_password@localhost:5432/cms_db"
     frontend_origins: str = "http://localhost:3000"
 
     static_generator_url: str = "http://localhost:8001"
     metrics_service_url: str = "http://localhost:8000"
+    admin_api_key: str = ""
 
     github_token: str = ""
     github_dispatch_event_type: str = "cms-publish"

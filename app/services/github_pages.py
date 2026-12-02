@@ -90,7 +90,6 @@ async def commit_file_to_github(
 
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
-            # Obtener SHA actual si el archivo ya existe en la rama
             existing_sha: Optional[str] = None
             get_resp = await client.get(url, headers=headers, params={"ref": site.github_branch})
             if get_resp.status_code == 200:
@@ -119,3 +118,58 @@ async def commit_file_to_github(
             }
     except httpx.HTTPError as exc:
         return {"committed": False, "status": "GITHUB_ERROR", "detail": str(exc)}
+
+
+async def delete_file_from_github(
+    site: Site,
+    file_path: str,
+    commit_message: str,
+) -> Dict[str, Any]:
+    """Elimina un archivo del repositorio de GitHub Pages si existe."""
+    settings = get_settings()
+
+    if not site.github_owner or not site.github_repo:
+        return {"deleted": False, "status": "SKIPPED_NO_REPO"}
+    if not settings.github_token:
+        return {"deleted": False, "status": "SKIPPED_NO_TOKEN"}
+
+    clean_path = file_path.lstrip("/")
+    url = f"https://api.github.com/repos/{site.github_owner}/{site.github_repo}/contents/{clean_path}"
+    headers = {
+        "Authorization": f"Bearer {settings.github_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            get_resp = await client.get(url, headers=headers, params={"ref": site.github_branch})
+            if get_resp.status_code == 404:
+                return {"deleted": False, "status": "NOT_FOUND"}
+            if get_resp.status_code != 200:
+                return {
+                    "deleted": False,
+                    "status": f"GITHUB_HTTP_{get_resp.status_code}",
+                    "detail": get_resp.text,
+                }
+
+            existing_sha = get_resp.json().get("sha")
+            del_resp = await client.request(
+                "DELETE",
+                url,
+                headers=headers,
+                json={
+                    "message": commit_message,
+                    "sha": existing_sha,
+                    "branch": site.github_branch,
+                },
+            )
+            if del_resp.status_code in (200, 204):
+                return {"deleted": True, "status": "DELETED", "path": clean_path}
+            return {
+                "deleted": False,
+                "status": f"GITHUB_HTTP_{del_resp.status_code}",
+                "detail": del_resp.text,
+            }
+    except httpx.HTTPError as exc:
+        return {"deleted": False, "status": "GITHUB_ERROR", "detail": str(exc)}

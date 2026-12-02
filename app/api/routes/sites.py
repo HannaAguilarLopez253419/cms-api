@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, require_admin
 from app.core.database import get_db
 from app.models import Site, User
 from app.schemas import SiteCreate, SiteResponse, SiteUpdate
@@ -75,7 +75,7 @@ def update_site(
 def delete_site(
     site_id: str,
     db: Session = Depends(get_db),
-    _: User = Depends(get_current_user),
+    _: User = Depends(require_admin),
 ) -> None:
     site = db.get(Site, site_id)
     if not site:

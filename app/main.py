@@ -12,8 +12,20 @@ from app.core.database import Base, engine
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    settings = get_settings()
+    insecure_keys = {
+        "dev-secret-key-change-in-production-32chars",
+        "change-this-secret-key-in-production-min-32-chars",
+        "cambia-esta-clave-secreta-en-produccion-min-32-chars",
+    }
+    if settings.app_env == "production" and (
+        settings.secret_key in insecure_keys or len(settings.secret_key) < 32
+    ):
+        raise RuntimeError(
+            "SECRET_KEY insegura en producción: debe tener al menos 32 caracteres y no usar el valor por defecto."
+        )
     Base.metadata.create_all(bind=engine)
-    Path(get_settings().media_dir).mkdir(parents=True, exist_ok=True)
+    Path(settings.media_dir).mkdir(parents=True, exist_ok=True)
     yield
 
 

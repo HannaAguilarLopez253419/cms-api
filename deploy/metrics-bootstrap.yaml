@@ -1,0 +1,38 @@
+sites:
+  - slug: hanna-landing
+    name: HannaLanding
+    type: propia
+    timezone: America/Mexico_City
+    domains:
+      - host: hannaaguilarlopez253419.github.io
+        type: plataforma
+        environment: production
+        canonical: true
+    channels:
+      - type: beacon
+        origin_mode: exact
+        origins:
+          - https://hannaaguilarlopez253419.github.io
+        environments:
+          - production
+        path_prefix: /HannaLanding/
+        key_ref: env:BEACON_KEY_LANDING
+
+  - slug: mi-blog
+    name: Mi Blog
+    type: propia
+    timezone: America/Mexico_City
+    domains:
+      - host: hannaaguilarlopez253419.github.io
+        type: plataforma
+        environment: production
+        canonical: true
+    channels:
+      - type: beacon
+        origin_mode: exact
+        origins:
+          - https://hannaaguilarlopez253419.github.io
+        environments:
+          - production
+        path_prefix: /mi-blog/
+        key_ref: env:BEACON_KEY_BLOG

@@ -4,6 +4,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_current_user
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import create_access_token, get_password_hash, verify_password
 from app.models import User
@@ -22,6 +23,12 @@ def register(payload: UserCreate, db: Session = Depends(get_db)) -> TokenRespons
         )
 
     is_first_user = db.scalar(select(User.id).limit(1)) is None
+    if not is_first_user and not get_settings().allow_registration:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="El registro público está cerrado. Pide al administrador que cree tu cuenta.",
+        )
+
     user = User(
         email=payload.email,
         full_name=payload.full_name,

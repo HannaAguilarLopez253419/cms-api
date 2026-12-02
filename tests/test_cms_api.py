@@ -1,14 +1,21 @@
 import asyncio
+import json
 import os
 from unittest.mock import AsyncMock, patch
 
 os.environ["DATABASE_URL"] = "sqlite:///./test_cms.db"
 os.environ["SECRET_KEY"] = "test-secret-key-32-characters-minimum"
+os.environ["ALLOW_REGISTRATION"] = "false"
 
 import httpx
 
+from app.api.routes.publications import inject_beacon_script
+from app.core.config import get_settings
 from app.core.database import Base, engine
 from app.main import app
+from app.models import Site
+from app.services.metrics_client import MetricsServiceError, build_publication_route
+from app.services.static_generator import StaticGeneratorError
 
 
 def setup_module():
@@ -23,144 +30,235 @@ def teardown_module():
         os.remove("test_cms.db")
 
 
-def test_full_cms_flow():
+def test_beacon_injection_and_route_helpers():
+    site = Site(
+        slug="mi-blog",
+        name="Mi Blog",
+        site_type="DEV_BLOG",
+        metrics_site_slug="mi-blog",
+        metrics_public_key="pk_live_1234567890",
+    )
+    html = b"<html><body><h1>Hola</h1></body></html>"
+    injected = inject_beacon_script(html, site, "https://api.example.com")
+    text = injected.decode("utf-8")
+    assert text.count("/v1/beacon.js") == 1
+    assert 'data-key="pk_live_1234567890"' in text
+    assert 'data-site="mi-blog"' in text
+    assert text.index("/v1/beacon.js") < text.index("</body>")
+
+    # Si ya existe /v1/beacon.js, no duplica
+    injected_twice = inject_beacon_script(injected, site, "https://api.example.com")
+    assert injected_twice.decode("utf-8").count("/v1/beacon.js") == 1
+
+    # Cálculo de ruta real desde pages_url
+    assert build_publication_route("https://usuario.github.io/mi-blog/", "DEV_BLOG", "post-1") == "/mi-blog/post-1/"
+    assert build_publication_route("https://usuario.github.io/", "DEV_BLOG", "post-1") == "/post-1/"
+    assert build_publication_route("https://usuario.github.io/HannaLanding", "LANDING_PAGE", "hero") == "/HannaLanding/"
+
+
+def test_cms_api_end_to_end():
     async def _run():
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-            # 1. Health check
-            r = await client.get("/health")
-            assert r.status_code == 200
-            assert r.json()["status"] == "ok"
-
-            # 2. Registro y token JWT
+            # 1. Registro del primer usuario (admin) y bloqueo del segundo (403)
             r = await client.post(
                 "/api/v1/auth/register",
-                json={
-                    "email": "admin@cms.local",
-                    "full_name": "Admin CMS",
-                    "password": "password123",
-                },
+                json={"email": "admin@example.com", "full_name": "Admin", "password": "password123"},
             )
             assert r.status_code == 201
             token = r.json()["access_token"]
-            assert r.json()["user"]["role"] == "admin"
             headers = {"Authorization": f"Bearer {token}"}
 
-            # 3. Crear sitio para blog
-            r_site = await client.post(
+            r2 = await client.post(
+                "/api/v1/auth/register",
+                json={"email": "otro@example.com", "full_name": "Otro", "password": "password123"},
+            )
+            assert r2.status_code == 403
+
+            # 2. Validación de slugs inválidos y reservados (422)
+            for bad_slug in ["../hack", "con/barra", ".oculto", "data", "img", "admin"]:
+                r_bad = await client.post(
+                    "/api/v1/sites",
+                    headers=headers,
+                    json={"slug": bad_slug, "name": "Bad", "site_type": "DEV_BLOG"},
+                )
+                assert r_bad.status_code == 422
+
+            # 3. Crear sitios (Blog y Landing)
+            r_blog = await client.post(
                 "/api/v1/sites",
                 headers=headers,
                 json={
                     "slug": "mi-blog",
-                    "name": "Mi Blog Personal",
+                    "name": "Mi Blog",
                     "site_type": "DEV_BLOG",
                     "engine_hint": "astro",
                     "github_owner": "usuario",
-                    "github_repo": "blog-pages",
-                    "metrics_site_slug": "blog",
-                    "metrics_public_key": "pk_pages_123",
+                    "github_repo": "blog-repo",
+                    "pages_url": "https://usuario.github.io/blog-repo",
+                    "metrics_public_key": "pk_live_abc123",
                 },
             )
-            assert r_site.status_code == 201
-            site_id = r_site.json()["id"]
+            assert r_blog.status_code == 201
+            blog_id = r_blog.json()["id"]
 
-            # 4. Crear publicación en borrador
-            r_pub = await client.post(
-                "/api/v1/publications",
-                headers=headers,
-                json={
-                    "site_id": site_id,
-                    "slug": "hola-mundo",
-                    "title": "Hola Mundo desde el CMS",
-                    "summary": "Primer post",
-                    "canvas_blocks": [
-                        {
-                            "block_type": "markdown",
-                            "order_index": 0,
-                            "content_payload": {"markdown": "# Hola Mundo"},
-                        }
-                    ],
-                },
-            )
-            assert r_pub.status_code == 201
-            pub_id = r_pub.json()["id"]
-            assert r_pub.json()["status"] == "DRAFT"
-
-            # 5. Publicar (mock static-sites-generator + GitHub Pages dispatch)
-            fake_gen = {
-                "page_id": "page-abc123",
-                "document_id": pub_id,
-                "slug": "hola-mundo",
-                "status": "COMPLETED",
-                "build_id": "bld-999",
-                "output_url": "/api/v1/pages/page-abc123/content",
-                "checksum_sha256": "deadbeef",
-            }
-            fake_gh = {"dispatched": True, "status": "DISPATCHED"}
-
-            with (
-                patch("app.api.routes.publications.compile_publication_page", new=AsyncMock(return_value=fake_gen)),
-                patch("app.api.routes.publications.trigger_github_pages_deploy", new=AsyncMock(return_value=fake_gh)),
-            ):
-                r_publish = await client.post(f"/api/v1/publications/{pub_id}/publish", headers=headers, json={})
-                assert r_publish.status_code == 200
-                pub_data = r_publish.json()["publication"]
-                assert pub_data["status"] == "PUBLISHED"
-                assert pub_data["build_id"] == "bld-999"
-                assert pub_data["github_dispatch_status"] == "DISPATCHED"
-
-            # 6. Sincronizar métricas desde metrics-navigation hacia PostgreSQL
-            fake_metrics = {
-                "document_id": pub_id,
-                "metric_reference_id": "metric-ref-123",
-                "views_total": 1200,
-                "unique_visitors": 850,
-                "avg_dwell_time_sec": 180,
-                "bounce_rate_bp": 3200,
-                "conversion_rate_bp": 410,
-                "ad_impressions": 2000,
-                "post_lifecycle_stage": "CRECIMIENTO",
-            }
-            with patch("app.api.routes.metrics.fetch_document_metrics", new=AsyncMock(return_value=fake_metrics)):
-                r_sync = await client.post(f"/api/v1/publications/{pub_id}/metrics/sync", headers=headers)
-                assert r_sync.status_code == 200
-                assert r_sync.json()["views_total"] == 1200
-
-            r_summary = await client.get(f"/api/v1/sites/{site_id}/metrics/summary", headers=headers)
-            assert r_summary.status_code == 200
-            assert r_summary.json()["total_views"] == 1200
-            assert r_summary.json()["published_publications"] == 1
-
-            # 7. Crear sitio para HannaLanding y subir imagen + texto
             r_landing = await client.post(
                 "/api/v1/sites",
                 headers=headers,
                 json={
                     "slug": "hanna-landing",
-                    "name": "Hanna Landing Page",
+                    "name": "HannaLanding",
                     "site_type": "LANDING_PAGE",
                     "engine_hint": "astro",
                     "github_owner": "HannaAguilarLopez253419",
                     "github_repo": "HannaLanding",
-                    "github_branch": "main",
+                    "pages_url": "https://hannaaguilarlopez253419.github.io/HannaLanding",
                 },
             )
             assert r_landing.status_code == 201
             landing_id = r_landing.json()["id"]
 
-            fake_commit = {"committed": True, "status": "COMMITTED", "path": "img/hero.png"}
-            with patch("app.api.routes.media.commit_file_to_github", new=AsyncMock(return_value=fake_commit)):
-                r_upload = await client.post(
-                    "/api/v1/media/upload",
+            # 4. Validación de block_type (rechaza 'markdown' con 422 y normaliza minúsculas)
+            r_bad_block = await client.post(
+                "/api/v1/publications",
+                headers=headers,
+                json={
+                    "site_id": blog_id,
+                    "slug": "bloque-invalido",
+                    "title": "Bloque inválido",
+                    "canvas_blocks": [{"block_type": "markdown", "order_index": 0, "content_payload": {"text": "x"}}],
+                },
+            )
+            assert r_bad_block.status_code == 422
+
+            # Publicar con GITHUB_TOKEN vacío -> 502 y no queda PUBLISHED
+            r_post = await client.post(
+                "/api/v1/publications",
+                headers=headers,
+                json={
+                    "site_id": blog_id,
+                    "slug": "primer-post",
+                    "title": "Primer Post",
+                    "canvas_blocks": [{"block_type": "paragraph", "order_index": 0, "content_payload": {"text": "Hola"}}],
+                },
+            )
+            assert r_post.status_code == 201
+            assert r_post.json()["canvas_blocks"][0]["block_type"] == "PARAGRAPH"
+            post_id = r_post.json()["id"]
+
+            fake_gen = {
+                "page_id": "page-1",
+                "status": "COMPLETED",
+                "build_id": "bld-1",
+                "output_url": "/api/v1/pages/page-1/content",
+                "checksum_sha256": "abc",
+            }
+            get_settings().github_token = ""
+            with (
+                patch("app.api.routes.publications.compile_publication_page", new=AsyncMock(return_value=fake_gen)),
+                patch("app.api.routes.publications.fetch_compiled_html", new=AsyncMock(return_value=b"<html><body><h1>Post</h1></body></html>")),
+            ):
+                r_no_tok = await client.post(f"/api/v1/publications/{post_id}/publish", headers=headers, json={})
+                assert r_no_tok.status_code == 502
+            assert (await client.get(f"/api/v1/publications/{post_id}", headers=headers)).json()["status"] == "DRAFT"
+
+            # 5. github_content_path fuera de data/ -> 422
+            r_bad_path = await client.post(
+                f"/api/v1/publications/{post_id}/publish",
+                headers=headers,
+                json={"github_content_path": "index.html"},
+            )
+            assert r_bad_path.status_code == 422
+
+            # 6. Publicar post del blog con éxito: sube {slug}/index.html (con beacon) y data/cms-content.json
+            committed_files = []
+
+            async def fake_commit(site, file_path, content_bytes, commit_message):
+                committed_files.append((site.slug, file_path, content_bytes))
+                return {"committed": True, "status": "COMMITTED", "path": file_path}
+
+            with (
+                patch("app.api.routes.publications.compile_publication_page", new=AsyncMock(return_value=fake_gen)),
+                patch("app.api.routes.publications.fetch_compiled_html", new=AsyncMock(return_value=b"<html><body><h1>Post</h1></body></html>")),
+                patch("app.api.routes.publications.commit_file_to_github", side_effect=fake_commit),
+            ):
+                r_pub = await client.post(f"/api/v1/publications/{post_id}/publish", headers=headers, json={})
+                assert r_pub.status_code == 200
+                assert r_pub.json()["public_url"] == "https://usuario.github.io/blog-repo/primer-post/"
+                html_entry = next(c for (_, p, c) in committed_files if p == "primer-post/index.html")
+                assert b"/v1/beacon.js" in html_entry
+                assert any(p == "data/cms-content.json" for (_, p, _) in committed_files)
+
+            # 7. Publicar landing con el generador caído -> 200 (no usa static-sites-generator)
+            committed_files.clear()
+            r_l1 = await client.post(
+                "/api/v1/publications",
+                headers=headers,
+                json={"site_id": landing_id, "slug": "hero", "title": "Hero"},
+            )
+            l1_id = r_l1.json()["id"]
+            with (
+                patch(
+                    "app.api.routes.publications.compile_publication_page",
+                    new=AsyncMock(side_effect=StaticGeneratorError("Generador caído")),
+                ),
+                patch("app.api.routes.publications.commit_file_to_github", side_effect=fake_commit),
+            ):
+                r_land_pub = await client.post(f"/api/v1/publications/{l1_id}/publish", headers=headers, json={})
+                assert r_land_pub.status_code == 200
+                assert r_land_pub.json()["generator_result"] == {}
+                assert committed_files[0][1] == "data/cms-content.json"
+
+            # 8. Despublicar post del blog: limpia {slug}/index.html
+            deleted_files = []
+
+            async def fake_delete(site, file_path, commit_message):
+                deleted_files.append(file_path)
+                return {"deleted": True, "status": "DELETED"}
+
+            with (
+                patch("app.api.routes.publications.delete_file_from_github", side_effect=fake_delete),
+                patch("app.api.routes.publications.commit_file_to_github", side_effect=fake_commit),
+            ):
+                r_unpub = await client.patch(
+                    f"/api/v1/publications/{post_id}",
                     headers=headers,
-                    data={"site_id": landing_id, "sync_to_github": "true", "github_folder": "img"},
-                    files={"file": ("hero.png", b"\x89PNG\r\n\x1a\nfake", "image/png")},
+                    json={"status": "DRAFT"},
                 )
-                assert r_upload.status_code == 201
-                assert r_upload.json()["github_path"].startswith("img/")
+                assert r_unpub.status_code == 200
+                assert "primer-post/index.html" in deleted_files
 
-            r_public = await client.get("/api/v1/public/sites/hanna-landing/content")
-            assert r_public.status_code == 200
-            assert len(r_public.json()["media"]) == 1
+            # 9. Métricas sin fallback: cuando GraphQL falla -> 502 en sync
+            with patch(
+                "app.api.routes.metrics.fetch_document_metrics",
+                new=AsyncMock(side_effect=MetricsServiceError("GraphQL no disponible")),
+            ):
+                r_met_err = await client.post(f"/api/v1/publications/{l1_id}/metrics/sync", headers=headers)
+                assert r_met_err.status_code == 502
 
-    asyncio.run(_run(), loop_factory=lambda: asyncio.SelectorEventLoop())
+            # 10. Métricas con refresh=true exitoso
+            fake_metrics = {
+                "document_id": l1_id,
+                "metric_reference_id": "gql-1",
+                "views_total": 42,
+                "unique_visitors": 30,
+                "avg_dwell_time_sec": 0,
+                "bounce_rate_bp": 0,
+                "conversion_rate_bp": 0,
+                "ad_impressions": 0,
+                "post_lifecycle_stage": "ACTIVO",
+            }
+            with patch("app.api.routes.metrics.fetch_document_metrics", new=AsyncMock(return_value=fake_metrics)):
+                r_met = await client.get(f"/api/v1/publications/{l1_id}/metrics?refresh=true", headers=headers)
+                assert r_met.status_code == 200
+                assert r_met.json()[0]["views_total"] == 42
+
+            # 11. Validación de magic bytes al subir imagen falsa
+            r_bad_img = await client.post(
+                "/api/v1/media/upload",
+                headers=headers,
+                files={"file": ("fake.png", b"no-es-un-png-real", "image/png")},
+            )
+            assert r_bad_img.status_code == 400
+
+    asyncio.run(_run())

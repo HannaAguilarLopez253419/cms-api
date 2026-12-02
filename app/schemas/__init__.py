@@ -1,6 +1,32 @@
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional
-from pydantic import BaseModel, ConfigDict, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+
+SLUG_PATTERN = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+RESERVED_SLUGS = {
+    "data",
+    "img",
+    "css",
+    "js",
+    "assets",
+    "static",
+    "index",
+    "admin",
+    "api",
+    "uploads",
+}
+GITHUB_CONTENT_PATH_PATTERN = re.compile(r"^data/[a-z0-9._-]+\.json$")
+
+
+def _validate_safe_slug(value: str) -> str:
+    if not SLUG_PATTERN.match(value):
+        raise ValueError(
+            "El slug solo puede contener minúsculas, números y guiones internos (sin '/', '..' ni punto inicial)"
+        )
+    if value in RESERVED_SLUGS:
+        raise ValueError(f"El slug '{value}' es un nombre reservado")
+    return value
 
 
 # --- Auth & Users ---
@@ -32,13 +58,18 @@ class SiteCreate(BaseModel):
     slug: str = Field(min_length=2, max_length=120)
     name: str = Field(min_length=2, max_length=255)
     site_type: str = Field(default="DEV_BLOG", pattern="^(LANDING_PAGE|DEV_BLOG)$")
-    engine_hint: str = Field(default="astro", pattern="^(astro|hugo|quarto)$")
+    engine_hint: str = Field(default="quarto", pattern="^(astro|hugo|quarto)$")
     pages_url: Optional[str] = None
     github_owner: Optional[str] = None
     github_repo: Optional[str] = None
     github_branch: str = "main"
     metrics_site_slug: Optional[str] = None
     metrics_public_key: Optional[str] = None
+
+    @field_validator("slug")
+    @classmethod
+    def validate_slug(cls, v: str) -> str:
+        return _validate_safe_slug(v)
 
 
 class SiteUpdate(BaseModel):
@@ -69,6 +100,9 @@ class SiteResponse(BaseModel):
     created_at: datetime
 
 
+ALLOWED_BLOCK_TYPES = {"HEADING", "PARAGRAPH", "CODE", "IMAGE", "QUOTE", "SECTION"}
+
+
 # --- Publications & Canvas Blocks ---
 class CanvasBlockSchema(BaseModel):
     block_id: Optional[str] = None
@@ -76,6 +110,16 @@ class CanvasBlockSchema(BaseModel):
     order_index: int = 0
     content_payload: Dict[str, Any]
     style_config: Optional[Dict[str, Any]] = None
+
+    @field_validator("block_type")
+    @classmethod
+    def validate_block_type(cls, v: str) -> str:
+        normalized = v.strip().upper()
+        if normalized not in ALLOWED_BLOCK_TYPES:
+            raise ValueError(
+                f"block_type '{v}' no permitido. Usa uno de: {', '.join(sorted(ALLOWED_BLOCK_TYPES))}"
+            )
+        return normalized
 
 
 class PublicationCreate(BaseModel):
@@ -88,6 +132,11 @@ class PublicationCreate(BaseModel):
     canvas_blocks: List[CanvasBlockSchema] = Field(default_factory=list)
     metadata_values: Dict[str, Any] = Field(default_factory=dict)
 
+    @field_validator("slug")
+    @classmethod
+    def validate_slug(cls, v: str) -> str:
+        return _validate_safe_slug(v)
+
 
 class PublicationUpdate(BaseModel):
     slug: Optional[str] = None
@@ -97,6 +146,13 @@ class PublicationUpdate(BaseModel):
     frozen_template: Optional[Dict[str, Any]] = None
     canvas_blocks: Optional[List[CanvasBlockSchema]] = None
     metadata_values: Optional[Dict[str, Any]] = None
+
+    @field_validator("slug")
+    @classmethod
+    def validate_slug(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return v
+        return _validate_safe_slug(v)
 
 
 class PublicationResponse(BaseModel):
@@ -124,14 +180,23 @@ class PublicationResponse(BaseModel):
 
 class PublishRequest(BaseModel):
     async_mode: bool = False
-    trigger_github_pages: bool = True
-    commit_content_json_to_github: bool = False
+    trigger_github_pages: bool = False
+    commit_content_json_to_github: bool = True
     github_content_path: str = "data/cms-content.json"
+
+    @field_validator("github_content_path")
+    @classmethod
+    def validate_github_content_path(cls, v: str) -> str:
+        if ".." in v or not GITHUB_CONTENT_PATH_PATTERN.match(v):
+            raise ValueError("github_content_path debe cumplir el patrón ^data/[a-z0-9._-]+\\.json$")
+        return v
 
 
 class PublishResponse(BaseModel):
     publication: PublicationResponse
-    generator_result: Dict[str, Any]
+    public_url: Optional[str] = None
+    generator_result: Optional[Dict[str, Any]] = None
+    github_html_result: Optional[Dict[str, Any]] = None
     github_dispatch_result: Optional[Dict[str, Any]] = None
     github_commit_result: Optional[Dict[str, Any]] = None
 
