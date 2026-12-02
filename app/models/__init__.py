@@ -39,7 +39,7 @@ class Site(Base):
     slug: Mapped[str] = mapped_column(String(120), unique=True, index=True, nullable=False)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     site_type: Mapped[str] = mapped_column(String(50), default="DEV_BLOG", nullable=False)  # LANDING_PAGE | DEV_BLOG
-    engine_hint: Mapped[str] = mapped_column(String(32), default="astro", nullable=False)  # astro | hugo | quarto
+    engine_hint: Mapped[str] = mapped_column(String(32), default="quarto", nullable=False)  # astro | hugo | quarto
     pages_url: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 
     # Integración con repositorio separado de GitHub Pages

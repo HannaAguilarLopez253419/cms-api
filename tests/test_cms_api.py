@@ -15,6 +15,7 @@ from app.core.database import Base, engine
 from app.main import app
 from app.models import Site
 from app.services.metrics_client import MetricsServiceError, build_publication_route
+from app.services.post_decorator import decorate_post_html
 from app.services.static_generator import StaticGeneratorError
 
 
@@ -54,6 +55,33 @@ def test_beacon_injection_and_route_helpers():
     assert build_publication_route("https://usuario.github.io/mi-blog/", "DEV_BLOG", "post-1") == "/mi-blog/post-1/"
     assert build_publication_route("https://usuario.github.io/", "DEV_BLOG", "post-1") == "/post-1/"
     assert build_publication_route("https://usuario.github.io/HannaLanding", "LANDING_PAGE", "hero") == "/HannaLanding/"
+
+
+def test_post_decorator_idempotent_and_safe():
+    site = Site(slug="mi-blog", name='Blog <Hanna>', site_type="DEV_BLOG")
+    raw = "<html><head></head><body><article>Contenido</article></body></html>"
+
+    once = decorate_post_html(raw, site, "https://hanna.github.io/HannaLanding/")
+    assert once.count("data-cms-post-css") == 1
+    assert once.count("data-cms-nav") == 1
+    assert once.count("data-cms-footer") == 1
+    assert "Blog &lt;Hanna&gt;" in once
+    assert "Landing</a>" in once
+
+    # Idempotente al republicar
+    twice = decorate_post_html(once, site, "https://hanna.github.io/HannaLanding/")
+    assert twice.count("data-cms-post-css") == 1
+    assert twice.count("data-cms-nav") == 1
+    assert twice.count("data-cms-footer") == 1
+
+    # Omite Landing si no hay landing_url y tolera HTML incompleto
+    incomplete = "<article>Solo cuerpo</article>"
+    no_landing = decorate_post_html(incomplete, site, None)
+    assert "data-cms-post-css" in no_landing
+    assert "data-cms-nav" in no_landing
+    assert "data-cms-footer" in no_landing
+    assert "Landing</a>" not in no_landing
+    assert "Visita mi landing" not in no_landing
 
 
 def test_cms_api_end_to_end():

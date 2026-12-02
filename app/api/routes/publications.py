@@ -23,6 +23,7 @@ from app.services.github_pages import (
     delete_file_from_github,
     trigger_github_pages_deploy,
 )
+from app.services.post_decorator import decorate_post_html
 from app.services.site_content import build_site_public_content
 from app.services.static_generator import (
     StaticGeneratorError,
@@ -279,7 +280,10 @@ async def publish_publication(
         except StaticGeneratorError as exc:
             raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
-        html_bytes = inject_beacon_script(html_bytes, site, settings.public_base_url)
+        landing_site = db.scalar(select(Site).where(Site.site_type == "LANDING_PAGE").limit(1))
+        landing_url = landing_site.pages_url if landing_site else None
+        decorated_html = decorate_post_html(html_bytes.decode("utf-8", errors="replace"), site, landing_url)
+        html_bytes = inject_beacon_script(decorated_html.encode("utf-8"), site, settings.public_base_url)
 
         github_html_result = await commit_file_to_github(
             site=site,

@@ -1,170 +1,94 @@
-# Guía de Despliegue en AWS EC2 (`cms-api` + Servicios Externos)
+# Guía de Despliegue y Actualización en AWS EC2 (`cms-api`)
 
-Esta guía explica paso a paso cómo desplegar todo el backend en **una sola instancia AWS EC2** copiando los repositorios y sin editar código.
-
----
-
-## 1. Requisitos previos
-
-- Cuenta de AWS.
-- Un dominio o subdominio (ejemplo: `api.midominio.com`).
-- Tu repositorio de `cms-api` subido a GitHub.
-- URLs de los repositorios externos (del profesor, **no se modifican**):
-  - `https://github.com/C1-2026-UPCHIAPAS-Aplicaciones-Web/static-sites-generator.git`
-  - `https://github.com/C1-2026-UPCHIAPAS-Aplicaciones-Web/metrics-navigation.git`
+Esta guía cubre la actualización de tu instancia **AWS EC2** existente (`https://micmsblog.duckdns.org`), el despliegue del panel de administración en **Vercel** y la resolución de problemas.
 
 ---
 
-## 2. Crear la instancia EC2 y apuntar el DNS
+## Parte A. Actualizar la EC2 existente
 
-1. En la consola de AWS EC2, crea una instancia:
-   - **SO**: Ubuntu Server 24.04 LTS
-   - **Tipo**: `t3.small` o superior (2 vCPU, 2 GB RAM)
-   - **Disco**: al menos 20 GB gp3
-2. Configura el **Security Group** abriendo únicamente:
-   - `22` (SSH): **Solo tu IP**
-   - `80` (HTTP): `0.0.0.0/0`
-   - `443` (HTTPS): `0.0.0.0/0`
-3. Asigna una **Elastic IP** a la instancia para que su IP pública no cambie al reiniciar.
-4. En tu proveedor DNS (DuckDNS, Cloudflare, Route53, etc.), crea un registro **A** de `api.midominio.com` apuntando a esa Elastic IP.
-
----
-
-## 3. Instalar Docker y Docker Compose en Ubuntu
-
-Conéctate por SSH a la EC2 y ejecuta:
-
-```bash
-sudo apt update && sudo apt install -y docker.io docker-compose-v2 git
-sudo usermod -aG docker $USER
-```
-
-Cierra sesión (`exit`) y vuelve a entrar por SSH para aplicar el grupo `docker`. Verifica con:
-
-```bash
-docker compose version
-```
-
----
-
-## 4. Clonar los 3 repositorios en `~/apps`
-
-```bash
-mkdir -p ~/apps && cd ~/apps
-git clone https://github.com/C1-2026-UPCHIAPAS-Aplicaciones-Web/static-sites-generator.git
-git clone https://github.com/C1-2026-UPCHIAPAS-Aplicaciones-Web/metrics-navigation.git
-git clone https://github.com/<TU_USUARIO>/<TU_REPO_CMS_API>.git cms-api
-```
-
-> Si algún repositorio es privado, usa una **Deploy Key** (`ssh-keygen -t ed25519` y agrégala en GitHub → Settings → Deploy keys) o clona usando un Personal Access Token (`https://<TOKEN>@github.com/...`).
-
----
-
-## 5. Configurar variables de entorno (`.env`)
-
-Entra a `cms-api` y crea `.env` desde `env.example`:
+### 1. Respaldar antes de tocar nada
+Conéctate por SSH a tu EC2 y respalda la base de datos PostgreSQL, tus archivos de configuración y anota el commit actual:
 
 ```bash
 cd ~/apps/cms-api
-cp env.example .env
+git rev-parse --short HEAD > ~/commit-anterior.txt
+cat ~/commit-anterior.txt
+
+docker exec cms-postgres pg_dump -U cms_user cms_db > ~/backup-$(date +%F).sql
+cp .env ~/backup.env
+cp deploy/nginx-cms.conf ~/backup-nginx-cms.conf
+cp docker-compose.ec2.yml ~/backup-docker-compose.ec2.yml
 ```
 
-Genera claves seguras con:
+### 2. Advertencia sobre HTTPS y `git pull`
+Si tu HTTPS en la EC2 se configuró editando a mano `deploy/nginx-cms.conf` y `docker-compose.ec2.yml`, un `git pull` puede rechazar el pull o pisar cambios locales. Antes de actualizar, revisa:
 
 ```bash
-openssl rand -hex 32
-# Para BEACON_KEY_LANDING y BEACON_KEY_BLOG (formato pk_live_<48 hex>):
-echo "pk_live_$(openssl rand -hex 24)"
+git status
+git diff
 ```
 
-Edita `.env` (`nano .env`) siguiendo esta tabla:
+Si modificaste esos archivos en la EC2:
+- Guarda el respaldo del paso 1.
+- Tras hacer `git pull`, vuelve a activar en `docker-compose.ec2.yml` el volumen `- /etc/letsencrypt:/etc/letsencrypt:ro` dentro de `nginx` y descomenta el bloque `server { listen 443 ssl; ... }` en `deploy/nginx-cms.conf`.
+- **Nunca uses `docker compose down -v`**, porque borra los volúmenes de PostgreSQL, Mongo, uploads y artefactos compilados.
 
-| Variable | Qué es | Ejemplo | Obligatoria |
-|---|---|---|---|
-| `APP_ENV` | Entorno (`production` activa validación estricta de `SECRET_KEY`) | `production` | Sí |
-| `SECRET_KEY` | Clave para firmar tokens JWT (mínimo 32 caracteres) | *(salida de `openssl rand -hex 32`)* | Sí |
-| `ACCESS_TOKEN_EXPIRE_MINUTES` | Duración de sesión JWT en minutos | `1440` | No |
-| `ALLOW_REGISTRATION` | Permite crear cuentas adicionales tras el primer admin | `false` | Sí |
-| `POSTGRES_USER` | Usuario de PostgreSQL | `cms_user` | Sí |
-| `POSTGRES_PASSWORD` | Contraseña de PostgreSQL | *(clave segura)* | Sí |
-| `POSTGRES_DB` | Nombre de la base de datos | `cms_db` | Sí |
-| `PUBLIC_BASE_URL` | URL pública HTTPS de tu API (para rutas de imágenes y beacon) | `https://api.midominio.com` | Sí |
-| `FRONTEND_ORIGINS` | Orígenes permitidos por CORS separados por coma, sin `/` final | `http://localhost:3000,https://mi-admin.vercel.app` | Sí |
-| `GITHUB_TOKEN` | Fine-grained token de GitHub para publicar en tus repos | `github_pat_...` | Sí |
-| `ADMIN_API_KEY` | Clave privada para consultar GraphQL de `metrics-navigation` | *(salida de `openssl rand -hex 32`)* | Sí |
-| `IP_HASH_SALT` | Salt privado para anonimizar IPs en `metrics-navigation` | *(salida de `openssl rand -hex 32`)* | Sí |
-| `BOOTSTRAP_ON_START` | Crea sitios/canales desde `deploy/metrics-bootstrap.yaml` al iniciar | `true` | Sí |
-| `BEACON_KEY_LANDING` | Clave pública del beacon para `HannaLanding` | `pk_live_<48 hex>` | Sí |
-| `BEACON_KEY_BLOG` | Clave pública del beacon para el blog | `pk_live_<48 hex>` | Sí |
-| `METRICS_CORS_ORIGINS` | Orígenes permitidos para beacons en métricas | `https://hannaaguilarlopez253419.github.io` | Sí |
-| `METRICS_CORS_ORIGIN_REGEX` | Regex de orígenes para GitHub Pages | `https://.*\.github\.io` | No |
+### 3. Actualizar código y comparar variables nuevas
+```bash
+cd ~/apps/cms-api
+git pull
+diff <(cut -d= -f1 env.example | sort) <(cut -d= -f1 .env | sort)
+```
 
----
+Variables nuevas que debes agregar a `.env` si aún no están:
+- `ADMIN_API_KEY`: clave privada para consultar GraphQL (`/v1/query`) en `metrics-navigation`.
+- `IP_HASH_SALT`: salt privado para anonimizar IPs en `metrics-navigation`.
+- `BOOTSTRAP_ON_START`: `true` en el primer arranque para dar de alta los sitios/canales desde `deploy/metrics-bootstrap.yaml`.
+- `BEACON_KEY_LANDING` y `BEACON_KEY_BLOG`: claves públicas del beacon. **Formato exacto que exige `metrics-navigation`:** `pk_live_<48 caracteres hex>` (puedes generarlas con `echo "pk_live_$(openssl rand -hex 24)"`).
+- `METRICS_CORS_ORIGINS`: origen de GitHub Pages (`https://hannaaguilarlopez253419.github.io`).
+- `METRICS_CORS_ORIGIN_REGEX`: `https://.*\.github\.io`.
 
-## 6. Crear el Token de GitHub
-
-1. En GitHub ve a **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
-2. En **Repository access**, selecciona **Only select repositories** y marca únicamente tus dos repositorios: el del **blog** y **`HannaLanding`**.
-3. En **Permissions → Repository permissions**, otorga **Contents: Read and write**.
-4. Copia el token generado en `GITHUB_TOKEN` dentro de `.env`.
-
----
-
-## 7. Levantar todo el ecosistema
+### 4. Levantar servicios y comprobar salud
+En `~/apps`, las carpetas hermanas deben llamarse exactamente `cms-api`, `static-sites-generator` y `metrics-navigation`.
 
 ```bash
 cd ~/apps/cms-api
 docker compose -f docker-compose.ec2.yml up -d --build
+curl -s https://micmsblog.duckdns.org/health
 ```
 
-Verifica el estado y salud de los servicios:
+### 5. Tabla del `.env` de producción
+
+| Variable | Descripción | Ejemplo | Obligatoria |
+|---|---|---|---|
+| `APP_ENV` | Activa validación estricta de `SECRET_KEY` | `production` | Sí |
+| `SECRET_KEY` | Clave JWT (mínimo 32 caracteres) | *(salida de `openssl rand -hex 32`)* | Sí |
+| `POSTGRES_USER` | Usuario de PostgreSQL | `cms_user` | Sí |
+| `POSTGRES_PASSWORD` | Contraseña de PostgreSQL | *(clave segura)* | Sí |
+| `POSTGRES_DB` | Base de datos PostgreSQL | `cms_db` | Sí |
+| `PUBLIC_BASE_URL` | URL pública HTTPS de tu API | `https://micmsblog.duckdns.org` | Sí |
+| `FRONTEND_ORIGINS` | Orígenes CORS de Vercel y local (sin `/` final) | `http://localhost:5173,https://tu-admin.vercel.app` | Sí |
+| `ALLOW_REGISTRATION` | Bloquea registros tras el primer admin | `false` | Sí |
+| `GITHUB_TOKEN` | Fine-grained token de GitHub | `github_pat_...` | Sí |
+| `ADMIN_API_KEY` | Clave para GraphQL de `metrics-navigation` | *(salida de `openssl rand -hex 32`)* | Sí |
+| `IP_HASH_SALT` | Salt para hashes de IP | *(salida de `openssl rand -hex 32`)* | Sí |
+| `BOOTSTRAP_ON_START` | Ejecuta el alta automática de `metrics-bootstrap.yaml` | `true` | Sí |
+| `BEACON_KEY_LANDING` | Clave pública de `HannaLanding` (`pk_live_` + 48 hex) | `pk_live_...` | Sí |
+| `BEACON_KEY_BLOG` | Clave pública del blog (`pk_live_` + 48 hex) | `pk_live_...` | Sí |
+| `METRICS_CORS_ORIGINS` | Orígenes permitidos para `beacon.js` | `https://hannaaguilarlopez253419.github.io` | Sí |
+
+> **Token de GitHub (`GITHUB_TOKEN`):** crea un **Fine-grained personal access token** en GitHub con acceso únicamente a tus dos repositorios (el del blog y `HannaLanding`) y permiso **Contents: Read and write**.
+
+### 6. HTTPS
+En tu EC2 actual el HTTPS ya está configurado. Para una EC2 nueva:
+- **Opción recomendada:** Cloudflare Proxy apuntando a tu Elastic IP (SSL Flexible/Full) sin editar archivos de Nginx.
+- **Con Certbot:** primero levanta todo en HTTP (`80`), detén `nginx`, genera el certificado (`sudo certbot certonly --standalone -d api.tudominio.com`), activa `- /etc/letsencrypt:/etc/letsencrypt:ro` en `docker-compose.ec2.yml` y el bloque `443` en `deploy/nginx-cms.conf`, y vuelve a iniciar `nginx`.
+
+### 7. Crear el primer usuario admin
+Solo el primer usuario puede registrarse libremente; cualquier intento posterior devuelve `403` mientras `ALLOW_REGISTRATION=false`:
 
 ```bash
-docker compose -f docker-compose.ec2.yml ps
-curl http://localhost/health
-docker compose -f docker-compose.ec2.yml logs -f cms-api
-```
-
-> Solo los puertos `80` y `443` de Nginx quedan expuestos al exterior; `cms-api` (8080), `static-sites-generator` (8001) y `metrics-navigation` (8000) solo se comunican internamente.
-
----
-
-## 8. Configurar HTTPS
-
-Vercel exige que la API responda por HTTPS.
-
-### Opción A (Recomendada): Cloudflare Proxy (sin editar archivos)
-1. En Cloudflare, apunta el registro **A** de `api.midominio.com` a tu Elastic IP con el proxy naranja activado.
-2. En **SSL/TLS**, selecciona **Flexible** (Cloudflare termina HTTPS y se comunica por el puerto 80 de Nginx sin que tengas que tocar certificados en la EC2).
-
-### Opción B: Certbot (Let's Encrypt) directo en la EC2
-Sigue este orden exacto:
-1. Primero levanta todo en **HTTP** (`docker compose -f docker-compose.ec2.yml up -d --build`) y confirma que `http://api.midominio.com/health` responde.
-2. Detén Nginx temporalmente y obtén el certificado:
-   ```bash
-   sudo apt install -y certbot
-   docker compose -f docker-compose.ec2.yml stop nginx
-   sudo certbot certonly --standalone -d api.midominio.com
-   ```
-3. Activa el volumen de certificados en `docker-compose.ec2.yml` (descomenta `- /etc/letsencrypt:/etc/letsencrypt:ro` en el servicio `nginx`).
-4. Activa el bloque `server { listen 443 ssl; ... }` en `deploy/nginx-cms.conf` y reemplaza `api.tudominio.com` por tu dominio real.
-5. Inicia Nginx nuevamente:
-   ```bash
-   docker compose -f docker-compose.ec2.yml up -d nginx
-   ```
-6. Para renovar en el futuro:
-   ```bash
-   docker compose -f docker-compose.ec2.yml stop nginx && sudo certbot renew && docker compose -f docker-compose.ec2.yml up -d nginx
-   ```
-
----
-
-## 9. Crear el primer usuario admin y cerrar el registro
-
-El primer usuario registrado se crea automáticamente como `admin`. Con `ALLOW_REGISTRATION=false`, cualquier registro posterior será rechazado con `403`.
-
-```bash
-curl -X POST https://api.midominio.com/api/v1/auth/register \
+curl -X POST https://micmsblog.duckdns.org/api/v1/auth/register \
   -H "Content-Type: application/json" \
   -d '{
     "email": "tu-correo@ejemplo.com",
@@ -173,19 +97,12 @@ curl -X POST https://api.midominio.com/api/v1/auth/register \
   }'
 ```
 
-Guarda el `access_token` devuelto para el siguiente paso.
-
----
-
-## 10. Registrar los dos sitios (Blog y Landing)
-
-Puedes hacerlo desde `https://api.midominio.com/docs` o con `curl` usando tu `TOKEN`, incluyendo `metrics_site_slug` y `metrics_public_key` (los mismos valores de `BEACON_KEY_BLOG` y `BEACON_KEY_LANDING` definidos en `.env`):
+### 8. Registrar los 2 sitios (Blog y Landing)
+Usa el `access_token` del paso anterior. El blog **debe** usar `"engine_hint": "quarto"` porque los motores `astro` y `hugo` de `static-sites-generator` solo devuelven el markdown dentro de un `<pre>`. Los slugs deben ser válidos (minúsculas, números y guiones; sin nombres reservados como `data`, `img`, `admin`, `api`).
 
 ```bash
-# 1. Sitio del Blog (DEV_BLOG)
-# Nota: usa "engine_hint": "quarto" porque es el único motor del generador que compila
-# HTML estilizado real; los motores "astro" y "hugo" solo devuelven el markdown dentro de un <pre>.
-curl -X POST https://api.midominio.com/api/v1/sites \
+# 1. Blog (DEV_BLOG)
+curl -X POST https://micmsblog.duckdns.org/api/v1/sites \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
   -d '{
@@ -193,119 +110,112 @@ curl -X POST https://api.midominio.com/api/v1/sites \
     "name": "Mi Blog",
     "site_type": "DEV_BLOG",
     "engine_hint": "quarto",
-    "github_owner": "<TU_USUARIO>",
+    "github_owner": "HannaAguilarLopez253419",
     "github_repo": "<TU_REPO_BLOG>",
     "github_branch": "main",
-    "pages_url": "https://<TU_USUARIO>.github.io/<TU_REPO_BLOG>",
+    "pages_url": "https://hannaaguilarlopez253419.github.io/<TU_REPO_BLOG>",
     "metrics_site_slug": "mi-blog",
     "metrics_public_key": "<BEACON_KEY_BLOG>"
   }'
 
-# 2. Sitio de la Landing (LANDING_PAGE)
-curl -X POST https://api.midominio.com/api/v1/sites \
+# 2. Landing (LANDING_PAGE)
+curl -X POST https://micmsblog.duckdns.org/api/v1/sites \
   -H "Authorization: Bearer <TOKEN>" \
   -H "Content-Type: application/json" \
   -d '{
     "slug": "hanna-landing",
     "name": "HannaLanding",
     "site_type": "LANDING_PAGE",
-    "engine_hint": "astro",
+    "engine_hint": "quarto",
     "github_owner": "HannaAguilarLopez253419",
     "github_repo": "HannaLanding",
     "github_branch": "main",
-    "pages_url": "https://HannaAguilarLopez253419.github.io/HannaLanding",
+    "pages_url": "https://hannaaguilarlopez253419.github.io/HannaLanding",
     "metrics_site_slug": "hanna-landing",
     "metrics_public_key": "<BEACON_KEY_LANDING>"
   }'
 ```
 
-### Pegar el beacon manualmente en `HannaLanding`
-Como `HannaLanding` conserva su propio `index.html`, pega este `<script>` justo antes de `</body>` en tu archivo `html/index.html` de `HannaLanding`:
+### 9. Activar GitHub Pages en los repositorios
+En GitHub ve a **Settings → Pages** en el repositorio del blog y confirma lo mismo en `HannaLanding`:
+- El repositorio debe ser **público**.
+- **Source:** `Deploy from a branch`.
+- **Branch:** `main` / `/ (root)`.
+
+### 10. Pegar a mano el beacon en `HannaLanding`
+En `HannaLanding`, el archivo `index.html` raíz solo redirige a `html/index.html`. Pega este `<script>` justo antes de `</body>` dentro de **`html/index.html`**:
 
 ```html
-<script defer src="https://api.midominio.com/v1/beacon.js" data-key="<BEACON_KEY_LANDING>" data-site="hanna-landing"></script>
+<script defer src="https://micmsblog.duckdns.org/v1/beacon.js" data-key="<BEACON_KEY_LANDING>" data-site="hanna-landing"></script>
 ```
 
-> En el blog (`DEV_BLOG`), `cms-api` inyecta este `<script>` automáticamente antes de subir `{slug}/index.html`.
+### 11. Desplegar el panel de administración en Vercel
+Sigue la **Parte B** de esta guía.
 
----
-
-## 10.1 Qué debe hacer la landing y el blog para mostrar el contenido
-
-Cada publicación guarda un archivo estático **`data/cms-content.json`** en la raíz del repositorio (ruta relativa `./data/cms-content.json`), por lo que la landing y el índice del blog solo deben hacer `fetch('./data/cms-content.json')` desde JavaScript.
-
-Estructura de `data/cms-content.json`:
-- `site`: `{ slug, name, site_type, pages_url }`
-- `publications`: arreglo de todas las publicaciones con estado `PUBLISHED` (`id`, `slug`, `title`, `summary`, `canvas_blocks`, `metadata_values`, `published_at`)
-- `media`: arreglo de imágenes del sitio (`id`, `filename`, `public_url`, `github_path`)
-
----
-
-## 11. Configurar GitHub Pages en cada repositorio
-
-En GitHub, entra a **Settings → Pages** tanto en tu repositorio del blog como en `HannaLanding`:
-- Asegúrate de que el repositorio sea **público**.
-- En **Build and deployment → Source**, elige **Deploy from a branch**.
-- Selecciona la rama **`main`** y carpeta **`/ (root)`**, y guarda.
-
----
-
-## 12. Conectar el Frontend del Admin en Vercel
-
-1. En Vercel, configura las variables de entorno del proyecto admin:
-   - `VITE_API_URL=https://api.midominio.com/api/v1`
-   - `VITE_ADMIN_EMAIL=tu-correo@ejemplo.com`
-2. Agrega la URL exacta de producción de Vercel en `~/apps/cms-api/.env` dentro de `FRONTEND_ORIGINS` (sin `/` al final) y recrea `cms-api`:
-   ```bash
-   cd ~/apps/cms-api && docker compose -f docker-compose.ec2.yml up -d cms-api
-   ```
-
----
-
-## 13. Probar de punta a punta (Publicación y Métricas)
-
+### 12. Prueba de punta a punta
 1. Inicia sesión en el panel admin de Vercel.
-2. Sube una imagen en una publicación de prueba y verifica en GitHub que apareció dentro de la carpeta `img/`.
-3. Pulsa **Publicar**: confirma que en el repo del blog se creó `{slug}/index.html` (con el beacon) y `data/cms-content.json`, y que en `HannaLanding` se actualizó `data/cms-content.json` sin sobrescribir su `index.html`.
-4. Abre la URL de GitHub Pages del sitio publicado.
-5. Comprueba en la EC2 que el evento llegó a `metrics-navigation` (`POST /v1/collect` con respuesta `202`):
+2. Crea una entrada en **Mi Blog**, agrega bloques e imagen y pulsa **Publicar**.
+3. Abre la portada del blog y la URL `{slug}/` en GitHub Pages: confirma que se ven con el nav, estilo y footer del blog.
+4. Revisa en la EC2 que llegó el evento de visita (`POST /v1/collect` con `202`):
    ```bash
    cd ~/apps/cms-api
-   docker compose -f docker-compose.ec2.yml logs --tail=50 metrics-navigation
+   docker compose -f docker-compose.ec2.yml logs --tail=40 metrics-navigation
    ```
-6. En el panel admin (sección **Estadísticas**), verifica que las visitas reales de esa publicación se sincronizan correctamente. (Tras verificar el primer arranque, puedes dejar `BOOTSTRAP_ON_START=false` en `.env` si no quieres re-ejecutar el seed al reiniciar).
+   y pulsa **Actualizar métricas** en **Estadísticas** del admin.
+5. Crea y publica una entrada en **HannaLanding**: confirma que se actualiza `data/cms-content.json` en el repo sin sobrescribir su `index.html`.
 
 ---
 
-## 14. Actualizar, respaldar y revisar logs
+## Parte B. Desplegar el panel de administración (React + Vite) en Vercel
 
-**Actualizar código de `cms-api`:**
+1. Sube el proyecto `cms-admin` a un repositorio de GitHub (confirma que `.env`, `node_modules` y `dist` estén en `.gitignore`).
+2. En Vercel, ve a **Add New → Project**, importa el repositorio y verifica:
+   - **Framework Preset:** `Vite`
+   - **Build Command:** `npm run build`
+   - **Output Directory:** `dist`
+   - El archivo `vercel.json` debe estar en la raíz con `{"rewrites":[{"source":"/(.*)","destination":"/index.html"}]}`.
+3. En **Settings → Environment Variables**, agrega:
+   - `VITE_API_URL=https://micmsblog.duckdns.org/api/v1` (con `/api/v1` y sin `/` final).
+   - *(Las variables `VITE_*` se incrustan al construir: si las cambias después, haz **Deployments → ⋯ → Redeploy** sin caché).*
+4. La API debe responder por **HTTPS** (de lo contrario el navegador bloqueará las peticiones por Mixed Content).
+5. En la EC2, dentro de `~/apps/cms-api/.env`, coloca en `FRONTEND_ORIGINS` la URL exacta de producción de Vercel **sin `/` final** más `http://localhost:5173`, separadas por coma y sin espacios:
+   ```dotenv
+   FRONTEND_ORIGINS=http://localhost:5173,https://tu-admin.vercel.app
+   ```
+   y recrea el contenedor de `cms-api`:
+   ```bash
+   cd ~/apps/cms-api
+   docker compose -f docker-compose.ec2.yml up -d --force-recreate cms-api
+   ```
+
+---
+
+## Parte C. Si algo falla
+
+| Síntoma | Causa probable | Cómo diagnosticar y corregir |
+|---|---|---|
+| Error CORS / `Failed to fetch` | Falta la URL de Vercel en `FRONTEND_ORIGINS` o `VITE_API_URL` está mal. | Revisa la consola del navegador (`Network`), verifica `FRONTEND_ORIGINS` en `.env` y ejecuta `docker compose -f docker-compose.ec2.yml up -d --force-recreate cms-api`. |
+| Mixed Content en el navegador | `VITE_API_URL` apunta a `http://` en lugar de `https://`. | Usa `https://micmsblog.duckdns.org/api/v1` y haz Redeploy sin caché en Vercel. |
+| `502` al publicar (GitHub) | `GITHUB_TOKEN` vacío, expirado o sin permiso `Contents: Read and write`. | Revisa `docker compose -f docker-compose.ec2.yml logs --tail=50 cms-api` y regenera el token sobre ambos repositorios. |
+| `502` del generador | `static-sites-generator` caído o sin responder. | Revisa `docker compose -f docker-compose.ec2.yml logs --tail=50 static-sites-generator` y `docker compose -f docker-compose.ec2.yml ps`. |
+| GitHub Pages no muestra cambios | Caché de GitHub Pages (~1 minuto tras el commit). | Espera 60 segundos y recarga con `Ctrl+Shift+R`; confirma el commit en GitHub. |
+| El post del blog se ve como código `<pre>` | El sitio tiene `engine_hint` distinto de `quarto`. | Cambia `engine_hint` a `quarto` desde el Dashboard del admin o con `PATCH /sites/{id}` y republica. |
+
+### Si el HTTPS se cae tras un `git pull`
+Restaura tus archivos respaldados en el Paso 1 de la Parte A y reinicia `nginx`:
 ```bash
 cd ~/apps/cms-api
-git pull
+cp ~/backup-nginx-cms.conf deploy/nginx-cms.conf
+cp ~/backup-docker-compose.ec2.yml docker-compose.ec2.yml
+docker compose -f docker-compose.ec2.yml up -d --force-recreate nginx
+```
+
+### Cómo volver atrás
+```bash
+cd ~/apps/cms-api
+git checkout $(cat ~/commit-anterior.txt)
+cp ~/backup.env .env
 docker compose -f docker-compose.ec2.yml up -d --build
+# Si necesitas restaurar la base de datos:
+cat ~/backup-FECHA.sql | docker exec -i cms-postgres psql -U cms_user -d cms_db
 ```
-
-**Respaldar PostgreSQL, uploads y artefactos:**
-```bash
-docker exec cms-postgres pg_dump -U cms_user cms_db > backup_$(date +%F).sql
-docker run --rm -v cms-api_cms_uploads:/data -v $(pwd):/backup alpine tar czf /backup/uploads_$(date +%F).tar.gz -C /data .
-docker run --rm -v cms-api_static_dist:/data -v $(pwd):/backup alpine tar czf /backup/static_dist_$(date +%F).tar.gz -C /data .
-```
-
-**Ver logs en vivo:**
-```bash
-docker compose -f docker-compose.ec2.yml logs -f cms-api static-sites-generator nginx
-```
-
----
-
-## 15. Problemas comunes
-
-| Problema | Causa / Solución |
-|---|---|
-| Error de CORS en Vercel | Agrega la URL exacta de producción de Vercel a `FRONTEND_ORIGINS` (sin `/` final) y ejecuta `docker compose -f docker-compose.ec2.yml up -d cms-api`. |
-| Mixed Content / bloqueo en navegador | El frontend en Vercel usa HTTPS; la API debe responder por HTTPS (`api.midominio.com`). |
-| `502 Bad Gateway` al publicar | El contenedor `static-sites-generator` está caído o tardando. Revisa `docker compose -f docker-compose.ec2.yml logs static-sites-generator`. |
-| Error de GitHub (`401` / `403` / `404`) | Verifica que `GITHUB_TOKEN` tenga permiso **Contents: Read and write** sobre ese repo y que `github_owner`/`github_repo`/`github_branch` sean exactos. |
-| El sitio en GitHub Pages no muestra cambios al instante | GitHub Pages tarda ~30–60 segundos en reconstruir tras un commit y el navegador puede cachear. Recarga con `Ctrl+Shift+R`. |
