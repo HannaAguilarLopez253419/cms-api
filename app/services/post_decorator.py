@@ -15,13 +15,33 @@ HEAD_CLOSE_RE = re.compile(r"</head>", re.IGNORECASE)
 BODY_CLOSE_RE = re.compile(r"</body>", re.IGNORECASE)
 
 
-def decorate_post_html(html: str, site, landing_url: Optional[str]) -> str:
-    """Inyecta CSS, nav y footer del blog en el HTML compilado por Quarto de forma idempotente."""
+ALLOWED_THEMES = {"lavanda", "oceano", "nocturno", "editorial"}
+
+
+def decorate_post_html(
+    html: str,
+    site,
+    landing_url: Optional[str],
+    theme: Optional[str] = None,
+) -> str:
+    """Inyecta CSS, nav, tema y footer del blog en el HTML compilado por Quarto de forma idempotente."""
     site_name = html_lib.escape(getattr(site, "name", None) or "Mi Blog", quote=True)
     safe_landing = html_lib.escape(landing_url.strip(), quote=True) if landing_url else ""
     year = datetime.now(timezone.utc).year
+    safe_theme = theme if theme in ALLOWED_THEMES else None
 
     result = html
+
+    # 0. Aplicar tema visual en <body> si corresponde
+    if safe_theme:
+        m_body_theme = BODY_OPEN_RE.search(result)
+        if m_body_theme:
+            open_tag = m_body_theme.group(0)
+            if "data-cms-theme=" in open_tag:
+                new_tag = re.sub(r'data-cms-theme="[^"]*"', f'data-cms-theme="{safe_theme}"', open_tag)
+            else:
+                new_tag = open_tag[:-1] + f' data-cms-theme="{safe_theme}">'
+            result = result[: m_body_theme.start()] + new_tag + result[m_body_theme.end() :]
 
     # 1. CSS y fuente en </head>
     if "data-cms-post-css" not in result:

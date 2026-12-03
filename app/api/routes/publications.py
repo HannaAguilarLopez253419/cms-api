@@ -282,7 +282,13 @@ async def publish_publication(
 
         landing_site = db.scalar(select(Site).where(Site.site_type == "LANDING_PAGE").limit(1))
         landing_url = landing_site.pages_url if landing_site else None
-        decorated_html = decorate_post_html(html_bytes.decode("utf-8", errors="replace"), site, landing_url)
+        post_theme = (pub.metadata_values or {}).get("theme")
+        decorated_html = decorate_post_html(
+            html_bytes.decode("utf-8", errors="replace"),
+            site,
+            landing_url,
+            theme=post_theme,
+        )
         html_bytes = inject_beacon_script(decorated_html.encode("utf-8"), site, settings.public_base_url)
 
         github_html_result = await commit_file_to_github(
