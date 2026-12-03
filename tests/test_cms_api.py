@@ -51,10 +51,10 @@ def test_beacon_injection_and_route_helpers():
     injected_twice = inject_beacon_script(injected, site, "https://api.example.com")
     assert injected_twice.decode("utf-8").count("/v1/beacon.js") == 1
 
-    # Cálculo de ruta real desde pages_url
-    assert build_publication_route("https://usuario.github.io/mi-blog/", "DEV_BLOG", "post-1") == "/mi-blog/post-1/"
-    assert build_publication_route("https://usuario.github.io/", "DEV_BLOG", "post-1") == "/post-1/"
-    assert build_publication_route("https://usuario.github.io/HannaLanding", "LANDING_PAGE", "hero") == "/HannaLanding/"
+    # Cálculo de ruta real desde pages_url (sin diagonal final, igual que normalizar_ruta en metrics-navigation)
+    assert build_publication_route("https://usuario.github.io/mi-blog/", "DEV_BLOG", "post-1") == "/mi-blog/post-1"
+    assert build_publication_route("https://usuario.github.io/", "DEV_BLOG", "post-1") == "/post-1"
+    assert build_publication_route("https://usuario.github.io/HannaLanding", "LANDING_PAGE", "hero") == "/HannaLanding"
 
 
 def test_post_decorator_idempotent_and_safe():

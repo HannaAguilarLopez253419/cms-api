@@ -11,16 +11,16 @@ class MetricsServiceError(Exception):
 
 
 def build_publication_route(pages_url: Optional[str], site_type: str, pub_slug: str) -> str:
-    """Calcula la ruta real a consultar en metrics-navigation a partir de site.pages_url."""
+    """Calcula la ruta normalizada (sin diagonal final) para consultar metrics-navigation."""
     base_path = ""
     if pages_url:
         parsed = urlsplit(pages_url.strip())
         base_path = parsed.path.rstrip("/")
 
     if site_type == "LANDING_PAGE":
-        return f"{base_path}/" if base_path else "/"
+        return base_path if base_path else "/"
 
-    return f"{base_path}/{pub_slug}/" if base_path else f"/{pub_slug}/"
+    return f"{base_path}/{pub_slug}" if base_path else f"/{pub_slug}"
 
 
 async def fetch_document_metrics(

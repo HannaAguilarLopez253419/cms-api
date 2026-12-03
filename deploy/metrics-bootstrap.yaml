@@ -34,5 +34,5 @@ sites:
           - https://hannaaguilarlopez253419.github.io
         environments:
           - production
-        path_prefix: /mi-blog/
+        path_prefix: /BLOG/
         key_ref: env:BEACON_KEY_BLOG
