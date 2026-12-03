@@ -31,7 +31,11 @@ async def sync_publication_metrics(
 
     site = db.get(Site, pub.site_id)
     site_slug = (site.metrics_site_slug or site.slug) if site else None
-    route = build_publication_route(site.pages_url, site.site_type, pub.slug) if site else None
+    route = (
+        None
+        if (site and site.site_type == "LANDING_PAGE")
+        else (build_publication_route(site.pages_url, site.site_type, pub.slug) if site else None)
+    )
 
     try:
         remote = await fetch_document_metrics(
